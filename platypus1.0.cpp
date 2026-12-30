@@ -1250,6 +1250,7 @@ int is_stalemate(const Bitboard &bb, const Gamestate &state) {
 }
 
 int quiescence(const Bitboard &bb, const Gamestate &state, bool white, int alpha, int beta, int depth) {
+    nodes_searched++;
     if (depth >= QUIESCENCE_MAX_DEPTH)
         return evaluate(bb, is_endgame(bb), state);
 
