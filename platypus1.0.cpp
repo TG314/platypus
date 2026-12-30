@@ -1263,52 +1263,57 @@ int quiescence(const Bitboard &bb, const Gamestate &state, bool white, int alpha
 
     bool in_check = white ? white_king_checked(bb) : black_king_checked(bb);
 
+    // Not in check: the side to move may decline all captures ("stand pat")
     if (!in_check) {
         int stand_pat = evaluate(bb, is_endgame(bb), state);
         if (white) {
             if (stand_pat >= beta) return stand_pat;
-            if (stand_pat > alpha) alpha = stand_pat;
+            alpha = std::max(alpha, stand_pat);
         } else {
             if (stand_pat <= alpha) return stand_pat;
-            if (stand_pat < beta)  beta = stand_pat;
+            beta = std::min(beta, stand_pat);
         }
     }
 
+    // In check: search every evasion. Otherwise: captures only.
     auto moves = in_check
         ? (white ? generate_white_moves(bb, state)    : generate_black_moves(bb, state))
         : (white ? generate_white_captures(bb, state) : generate_black_captures(bb, state));
 
-    int legal_moves_tried = 0;
+    // Most valuable victim first, then least valuable attacker
+    auto key = [&](const std::pair<int,int> &m) {
+        char victim = bb.piece_at(m.second);
+        if (victim == ' ') return -100000;
+        return 10 * abs(piece_value(victim)) - abs(piece_value(bb.piece_at(m.first)));
+    };
+    std::sort(moves.begin(), moves.end(),
+              [&](const auto &a, const auto &b) { return key(a) > key(b); });
 
-    for (const auto &move : moves) {
-        int from_sq = move.first, to_sq = move.second;
-        if (!in_check) {
-            if (white  && !(bb.black_all & (1ULL << to_sq))) continue;
-            if (!white && !(bb.white_all & (1ULL << to_sq))) continue;
-        }
+    int legal_moves = 0;
+    for (const auto &m : moves) {
+        auto result = white ? make_white_move(bb, state, m.first, m.second)
+                            : make_black_move(bb, state, m.first, m.second);
+        if (white ? white_king_checked(result.first) : black_king_checked(result.first))
+            continue;
+        legal_moves++;
 
+        int score = quiescence(result.first, result.second, !white, alpha, beta, depth + 1);
         if (white) {
-            auto result = make_white_move(bb, state, from_sq, to_sq);
-            if (white_king_checked(result.first)) continue;
-            legal_moves_tried++;
-            int score = quiescence(result.first, result.second, false, alpha, beta, depth + 1);
             if (score >= beta) return score;
-            if (score > alpha) alpha = score;
+            alpha = std::max(alpha, score);
         } else {
-            auto result = make_black_move(bb, state, from_sq, to_sq);
-            if (black_king_checked(result.first)) continue;
-            legal_moves_tried++;
-            int score = quiescence(result.first, result.second, true, alpha, beta, depth + 1);
             if (score <= alpha) return score;
-            if (score < beta)   beta = score;
+            beta = std::min(beta, score);
         }
     }
 
-    if (in_check && legal_moves_tried == 0)
+    if (in_check && legal_moves == 0)
         return white ? -MATE_SCORE + depth : MATE_SCORE - depth;
 
     return white ? alpha : beta;
 }
+
+
 int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, int alpha, int beta) {
     nodes_searched++;
     // --- TT PROBE ---
