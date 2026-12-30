@@ -454,7 +454,7 @@ int is_black_attacked(int sq_idx, const Bitboard &bb) {
     if (((bb.white_knights & ~(FILE_A | FILE_B)) >> 10) & bit) return true;
     if (((bb.white_knights & ~(FILE_H | FILE_G)) >> 6) & bit) return true;
     if (((bb.white_knights & ~FILE_H) << 17) & bit) return true;
-    if (((bb.white_knights << 15) & ~FILE_A) & bit) return true;
+    if (((bb.white_knights & ~FILE_A) << 15) & bit) return true;
     if (((bb.white_knights << 10) & ~(FILE_H | FILE_G)) & bit) return true;
     if (((bb.white_knights << 6) & ~(FILE_A | FILE_B)) & bit) return true;
 
@@ -1006,6 +1006,7 @@ std::pair<Bitboard,Gamestate> make_white_move(const Bitboard &bb, const Gamestat
             new_bb.black_queens &= ~to_bit;
         }
     }
+    new_state.white_to_move = !state.white_to_move;
     new_state.en_passant_target = -1; // Clear en passant target by default
     if (bb.white_pawns & from_bit) {
         if (to_y == from_y + 2) {
@@ -1101,7 +1102,7 @@ std::pair<Bitboard,Gamestate> make_black_move(const Bitboard &bb, const Gamestat
     } else if (bb.white_kings & to_bit) {
         new_bb.white_kings &= ~to_bit;
     }
-
+    new_state.white_to_move = !state.white_to_move;
     new_state.en_passant_target = -1; // Clear en passant target by default
     if (bb.black_pawns & from_bit) {
         if (to_y == from_y - 2) {
@@ -1775,7 +1776,7 @@ int main() {
             print_board(bb);
 
         }
-        state.white_to_move = !state.white_to_move;
+        
         if (is_checkmate(bb, state)) {
             std::cout << "Checkmate! " << (state.white_to_move ? "Black" : "White") << " wins!" << std::endl;
             break;
