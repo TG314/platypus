@@ -455,8 +455,8 @@ int is_black_attacked(int sq_idx, const Bitboard &bb) {
     if (((bb.white_knights & ~(FILE_H | FILE_G)) >> 6) & bit) return true;
     if (((bb.white_knights & ~FILE_H) << 17) & bit) return true;
     if (((bb.white_knights & ~FILE_A) << 15) & bit) return true;
-    if (((bb.white_knights << 10) & ~(FILE_H | FILE_G)) & bit) return true;
-    if (((bb.white_knights << 6) & ~(FILE_A | FILE_B)) & bit) return true;
+    if (((bb.white_knights & ~(FILE_G | FILE_H)) << 10) & bit) return true;
+    if (((bb.white_knights & ~(FILE_A | FILE_B)) << 6) & bit) return true;
 
 
     // white bishops / queens on diagonals
