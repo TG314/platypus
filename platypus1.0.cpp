@@ -1263,7 +1263,6 @@ int quiescence(const Bitboard &bb, const Gamestate &state, bool white, int alpha
 
     bool in_check = white ? white_king_checked(bb) : black_king_checked(bb);
 
-    // Not in check: the side to move may decline all captures ("stand pat")
     if (!in_check) {
         int stand_pat = evaluate(bb, is_endgame(bb), state);
         if (white) {
@@ -1275,12 +1274,10 @@ int quiescence(const Bitboard &bb, const Gamestate &state, bool white, int alpha
         }
     }
 
-    // In check: search every evasion. Otherwise: captures only.
     auto moves = in_check
         ? (white ? generate_white_moves(bb, state)    : generate_black_moves(bb, state))
         : (white ? generate_white_captures(bb, state) : generate_black_captures(bb, state));
 
-    // Most valuable victim first, then least valuable attacker
     auto key = [&](const std::pair<int,int> &m) {
         char victim = bb.piece_at(m.second);
         if (victim == ' ') return -100000;
@@ -1337,7 +1334,9 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
         entry->hash = h;
         entry->score = score;
         entry->depth = 0;
-        entry->flag = TT_EXACT;
+        entry->flag = score <= alpha ? TT_UPPERBOUND
+            : score >= beta  ? TT_LOWERBOUND
+            : TT_EXACT;
         return score;
 
     }
