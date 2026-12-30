@@ -1392,7 +1392,7 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
             int to_sq   = move.second;
             if (bb.black_all & (1ULL << to_sq)) {
                 char target_piece = bb.piece_at(to_sq);
-                int move_score = 10*piece_value(target_piece) +abs(piece_value(bb.piece_at(from_sq)));
+                int move_score = 10*abs(piece_value(target_piece)) - abs(piece_value(bb.piece_at(from_sq)));
                             
                 captures.emplace_back(from_sq, to_sq, move_score);
             } else {
@@ -1467,7 +1467,7 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
             int to_sq   = move.second;
             if (bb.white_all & (1ULL << to_sq)) {
                 char target_piece = bb.piece_at(to_sq); 
-                int move_score = 10*piece_value(target_piece) + abs(piece_value(bb.piece_at(from_sq)));
+                int move_score = 10*abs(piece_value(target_piece)) - abs(piece_value(bb.piece_at(from_sq)));
                 captures.emplace_back(from_sq, to_sq, move_score);
             } else {
                 quiet.push_back(move);
