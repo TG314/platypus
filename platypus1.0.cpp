@@ -1171,27 +1171,18 @@ int game_phase(const Bitboard &bb) {
     return std::min(phase, TOTAL_PHASE); // clamp in case of promotions
 }
 
-int castling_evaluation(const Bitboard &bb, const Gamestate &state, const int &endgame) {
-    (void)bb;
-    (void)endgame;
-
+int castling_evaluation(const Gamestate &state) {
+    const int CASTLED = 40, RIGHT = 10;
     int score = 0;
-    if (state.wcastled == false) {
-        if (state.castle[0]) score += 100; // White kingside
-        if (state.castle[1]) score += 100; // White queenside
-    }else{
-        score += 200; // Bonus for castled king
-    }
-    if (state.bcastled == false) {
-        if (state.castle[2]) score -= 100; // Black kingside
-        if (state.castle[3]) score -= 100; // Black queenside
-    }else{
-        score -= 200; // Penalty for castled king
-    }
+
+    if (state.wcastled) score += CASTLED;
+    else score += RIGHT * (state.castle[0] + state.castle[1]);
+
+    if (state.bcastled) score -= CASTLED;
+    else score -= RIGHT * (state.castle[2] + state.castle[3]);
 
     return score;
 }
-
 int evaluate(const Bitboard &bb, bool endgame, const Gamestate &state) {
     (void)endgame;
     int mg_score = 0, eg_score = 0;
@@ -1228,7 +1219,7 @@ int evaluate(const Bitboard &bb, bool endgame, const Gamestate &state) {
 
     score += doubled_pawn_penalty(bb);
     score += queen_development_pen(bb);
-    score += castling_evaluation(bb, state, phase < 12); // rough endgame-ish signal for this term
+    mg_score += castling_evaluation(state);
     return score;
 }
 
@@ -1721,14 +1712,6 @@ int main() {
         state.castle[1] = (castling_input.find('Q') != std::string::npos);
         state.castle[2] = (castling_input.find('k') != std::string::npos);
         state.castle[3] = (castling_input.find('q') != std::string::npos);
-        cout <<"has white castled? (Y/N): ";
-        char wcastled_input;
-        cin >> wcastled_input;
-        state.wcastled = (wcastled_input == 'Y' || wcastled_input == 'y');
-        cout <<"has black castled? (Y/N): ";
-        char bcastled_input;
-        cin >> bcastled_input;
-        state.bcastled = (bcastled_input == 'Y' || bcastled_input == 'y');
     } else {
         clear_tt();
         bb = Bitboard();
