@@ -395,9 +395,83 @@ int is_endgame(const Bitboard &bb) {
     return count <= 6; // Consider it endgame if there are 6 or fewer non-pawn pieces on the board
 }
 
+// ---- Magic bitboards for sliding pieces ----
+struct Magic {
+    std::uint64_t mask, magic;
+    std::uint64_t *attacks;
+    int shift;
+    unsigned index(std::uint64_t occupied) const { return unsigned(((occupied & mask) * magic) >> shift); }
+};
+Magic ROOK_MAGICS[64], BISHOP_MAGICS[64];
+std::uint64_t ROOK_TABLE_ATTACKS[102400], BISHOP_TABLE_ATTACKS[5248];
+
+// square-by-square version, only used to fill the tables at start-up
+std::uint64_t slow_attacks(int sq, std::uint64_t occupied, bool rook) {
+    const int dirs[2][4][2] = {{{1,1},{1,-1},{-1,1},{-1,-1}}, {{1,0},{-1,0},{0,1},{0,-1}}};
+    std::uint64_t result = 0;
+    for (const auto &d : dirs[rook]) {
+        for (int x = sq % 8 + d[0], y = sq / 8 + d[1]; x >= 0 && x < 8 && y >= 0 && y < 8; x += d[0], y += d[1]) {
+            const std::uint64_t bit = 1ULL << (y * 8 + x);
+            result |= bit;
+            if (occupied & bit) break;
+        }
+    }
+    return result;
+}
+
+void init_magics(Magic *magics, std::uint64_t *table, bool rook) {
+    std::mt19937_64 rng(1);
+    std::uint64_t occupancy[4096], reference[4096];
+    int used[4096] = {}, attempt = 0;
+    for (int sq = 0; sq < 64; sq++) {
+        const std::uint64_t rank = 0xFFULL << (8 * (sq / 8)), file = 0x0101010101010101ULL << (sq % 8);
+        // a piece on the far edge of a ray never changes the attack set
+        const std::uint64_t edges = ((0xFFULL | 0xFF00000000000000ULL) & ~rank)
+                                  | ((0x0101010101010101ULL | 0x8080808080808080ULL) & ~file);
+        Magic &m = magics[sq];
+        m.mask = slow_attacks(sq, 0, rook) & ~edges;
+        m.shift = 64 - __builtin_popcountll(m.mask);
+        m.attacks = table;
+
+        int size = 0;
+        std::uint64_t subset = 0;
+        do {                                  // every possible set of blockers
+            occupancy[size] = subset;
+            reference[size] = slow_attacks(sq, subset, rook);
+            size++;
+            subset = (subset - m.mask) & m.mask;
+        } while (subset);
+        table += size;
+
+        for (bool found = false; !found; ) {  // try random numbers until one has no harmful collisions
+            m.magic = rng() & rng() & rng();
+            attempt++;
+            found = true;
+            for (int i = 0; i < size; i++) {
+                const unsigned idx = m.index(occupancy[i]);
+                if (used[idx] != attempt) {
+                    used[idx] = attempt;
+                    m.attacks[idx] = reference[i];
+                } else if (m.attacks[idx] != reference[i]) {
+                    found = false;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+const bool MAGICS_READY = (init_magics(ROOK_MAGICS, ROOK_TABLE_ATTACKS, true),
+                           init_magics(BISHOP_MAGICS, BISHOP_TABLE_ATTACKS, false), true);
+
+inline std::uint64_t rook_attacks(int sq, std::uint64_t occupied) {
+    return ROOK_MAGICS[sq].attacks[ROOK_MAGICS[sq].index(occupied)];
+}
+inline std::uint64_t bishop_attacks(int sq, std::uint64_t occupied) {
+    return BISHOP_MAGICS[sq].attacks[BISHOP_MAGICS[sq].index(occupied)];
+}
+
 int is_white_attacked(int sq_idx, const Bitboard &bb) {
-    int x = sq_idx % 8;
-    int y = sq_idx / 8;
     std::uint64_t bit = 1ULL << sq_idx;
 
     // pawn attacks from black pawns
@@ -414,45 +488,10 @@ int is_white_attacked(int sq_idx, const Bitboard &bb) {
     if (((bb.black_knights & ~(FILE_G | FILE_H)) << 10) & bit) return true;
     if (((bb.black_knights & ~(FILE_A | FILE_B)) << 6) & bit) return true;
 
-    // black bishops / queens on diagonals
-    const int diag_dx[4] = {1, 1, -1, -1};
-    const int diag_dy[4] = {1, -1, 1, -1};
-    for (int i = 0; i < 4; i++) {
-        int dx = diag_dx[i];
-        int dy = diag_dy[i];
-        int nx = x + dx;
-        int ny = y + dy;
-        while (0 <= nx && nx < 8 && 0 <= ny && ny < 8) {
-            int nsq = ny * 8 + nx;
-            if ((bb.black_bishops & (1ULL << nsq)) || (bb.black_queens & (1ULL << nsq))) {
-                return true;
-            }
-            if (bb.all_pieces & (1ULL << nsq)) {
-                break;
-            }
-            nx += dx;
-            ny += dy;
-        }
-    }
+    // black bishops / rooks / queens
+    if (bishop_attacks(sq_idx, bb.all_pieces) & (bb.black_bishops | bb.black_queens)) return true;
+    if (rook_attacks(sq_idx, bb.all_pieces) & (bb.black_rooks | bb.black_queens)) return true;
 
-    // black rooks / queens on ranks/files
-    for (int i = 0; i < 4; i++) {
-        int dx = (i == 0 ? 1 : i == 1 ? -1 : 0);
-        int dy = (i == 2 ? 1 : i == 3 ? -1 : 0);
-        int nx = x + dx;
-        int ny = y + dy;
-        while (0 <= nx && nx < 8 && 0 <= ny && ny < 8) {
-            int nsq = ny * 8 + nx;
-            if ((bb.black_rooks & (1ULL << nsq)) || (bb.black_queens & (1ULL << nsq))) {
-                return true;
-            }
-            if (bb.all_pieces & (1ULL << nsq)) {
-                break;
-            }
-            nx += dx;
-            ny += dy;
-        }
-    }
     // king attacks
     if ((bb.black_kings >> 8) & bit) return true;             // down (no wrap possible)
     if (((bb.black_kings >> 9) & ~FILE_H) & bit) return true; // down-left  (h-file wraps to a)
@@ -466,8 +505,6 @@ int is_white_attacked(int sq_idx, const Bitboard &bb) {
 }
 
 int is_black_attacked(int sq_idx, const Bitboard &bb) {
-    int x = sq_idx % 8;
-    int y = sq_idx / 8;
     std::uint64_t bit = 1ULL << sq_idx;
 
     //pawn attacks from white pawns
@@ -485,44 +522,10 @@ int is_black_attacked(int sq_idx, const Bitboard &bb) {
     if (((bb.white_knights & ~(FILE_A | FILE_B)) << 6) & bit) return true;
 
 
-    // white bishops / queens on diagonals
-    const int diag_dx[4] = {1, 1, -1, -1};
-    const int diag_dy[4] = {1, -1, 1, -1};
-    for (int i = 0; i < 4; i++) {
-        int dx = diag_dx[i];
-        int dy = diag_dy[i];
-        int nx = x + dx;
-        int ny = y + dy;
-        while (0 <= nx && nx < 8 && 0 <= ny && ny < 8) {
-            int nsq = ny * 8 + nx;
-            if ((bb.white_bishops & (1ULL << nsq)) || (bb.white_queens & (1ULL << nsq))) {
-                return true;
-            }
-            if (bb.all_pieces & (1ULL << nsq)) {
-                break;
-            }
-            nx += dx;
-            ny += dy;
-        }
-    }
-    // white rooks / queens on ranks/files
-    for (int i = 0; i < 4; i++) {
-        int dx = (i == 0 ? 1 : i == 1 ? -1 : 0);
-        int dy = (i == 2 ? 1 : i == 3 ? -1 : 0);
-        int nx = x + dx;
-        int ny = y + dy;
-        while (0 <= nx && nx < 8 && 0 <= ny && ny < 8) {
-            int nsq = ny * 8 + nx;
-            if ((bb.white_rooks & (1ULL << nsq)) || (bb.white_queens & (1ULL << nsq))) {
-                return true;
-            }
-            if (bb.all_pieces & (1ULL << nsq)) {
-                break;
-            }
-            nx += dx;
-            ny += dy;
-        }
-    }
+    // white bishops / rooks / queens
+    if (bishop_attacks(sq_idx, bb.all_pieces) & (bb.white_bishops | bb.white_queens)) return true;
+    if (rook_attacks(sq_idx, bb.all_pieces) & (bb.white_rooks | bb.white_queens)) return true;
+
     // king attacks
     if ((bb.white_kings >> 8) & bit) return true;             // down (no wrap possible)
     if (((bb.white_kings >> 9) & ~FILE_H) & bit) return true; // down-left  (h-file wraps to a)
@@ -604,36 +607,24 @@ MoveList generate_white_captures(const Bitboard &bb, const Gamestate &state) {
     }
 
     // Bishops + queens (diagonals)
-    const int diag_dx[4] = {1,1,-1,-1}, diag_dy[4] = {1,-1,1,-1};
-    std::uint64_t bishops = bb.white_bishops | bb.white_queens;
-    while (bishops) {
-        int sq_idx = __builtin_ctzll(bishops); bishops &= bishops - 1;
-        int x = sq_idx % 8, y = sq_idx / 8;
-        for (int i = 0; i < 4; i++) {
-            int nx = x + diag_dx[i], ny = y + diag_dy[i];
-            while (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
-                int tsq = ny * 8 + nx;
-                if (bb.white_all & (1ULL << tsq)) break;
-                if (bb.black_all & (1ULL << tsq)) { moves.push_back({sq_idx, tsq}); break; }
-                nx += diag_dx[i]; ny += diag_dy[i];
-            }
+    std::uint64_t bishop_sliders = bb.white_bishops | bb.white_queens;
+    while (bishop_sliders) {
+        const int from = __builtin_ctzll(bishop_sliders); bishop_sliders &= bishop_sliders - 1;
+        std::uint64_t targets = bishop_attacks(from, bb.all_pieces) & bb.black_all;
+        while (targets) {
+            moves.push_back({from, __builtin_ctzll(targets)});
+            targets &= targets - 1;
         }
     }
 
     // Rooks + queens (orthogonals)
-    const int orth_dx[4] = {1,-1,0,0}, orth_dy[4] = {0,0,1,-1};
-    std::uint64_t rooks = bb.white_rooks | bb.white_queens;
-    while (rooks) {
-        int sq_idx = __builtin_ctzll(rooks); rooks &= rooks - 1;
-        int x = sq_idx % 8, y = sq_idx / 8;
-        for (int i = 0; i < 4; i++) {
-            int nx = x + orth_dx[i], ny = y + orth_dy[i];
-            while (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
-                int tsq = ny * 8 + nx;
-                if (bb.white_all & (1ULL << tsq)) break;
-                if (bb.black_all & (1ULL << tsq)) { moves.push_back({sq_idx, tsq}); break; }
-                nx += orth_dx[i]; ny += orth_dy[i];
-            }
+    std::uint64_t rook_sliders = bb.white_rooks | bb.white_queens;
+    while (rook_sliders) {
+        const int from = __builtin_ctzll(rook_sliders); rook_sliders &= rook_sliders - 1;
+        std::uint64_t targets = rook_attacks(from, bb.all_pieces) & bb.black_all;
+        while (targets) {
+            moves.push_back({from, __builtin_ctzll(targets)});
+            targets &= targets - 1;
         }
     }
 
@@ -689,36 +680,24 @@ MoveList generate_black_captures(const Bitboard &bb, const Gamestate &state) {
     }
 
     // Bishops + queens (diagonals)
-    const int diag_dx[4] = {1,1,-1,-1}, diag_dy[4] = {1,-1,1,-1};
-    std::uint64_t bishops = bb.black_bishops | bb.black_queens;
-    while (bishops) {
-        int sq_idx = __builtin_ctzll(bishops); bishops &= bishops - 1;
-        int x = sq_idx % 8, y = sq_idx / 8;
-        for (int i = 0; i < 4; i++) {
-            int nx = x + diag_dx[i], ny = y + diag_dy[i];
-            while (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
-                int tsq = ny * 8 + nx;
-                if (bb.black_all & (1ULL << tsq)) break;
-                if (bb.white_all & (1ULL << tsq)) { moves.push_back({sq_idx, tsq}); break; }
-                nx += diag_dx[i]; ny += diag_dy[i];
-            }
+    std::uint64_t bishop_sliders = bb.black_bishops | bb.black_queens;
+    while (bishop_sliders) {
+        const int from = __builtin_ctzll(bishop_sliders); bishop_sliders &= bishop_sliders - 1;
+        std::uint64_t targets = bishop_attacks(from, bb.all_pieces) & bb.white_all;
+        while (targets) {
+            moves.push_back({from, __builtin_ctzll(targets)});
+            targets &= targets - 1;
         }
     }
 
     // Rooks + queens (orthogonals)
-    const int orth_dx[4] = {1,-1,0,0}, orth_dy[4] = {0,0,1,-1};
-    std::uint64_t rooks = bb.black_rooks | bb.black_queens;
-    while (rooks) {
-        int sq_idx = __builtin_ctzll(rooks); rooks &= rooks - 1;
-        int x = sq_idx % 8, y = sq_idx / 8;
-        for (int i = 0; i < 4; i++) {
-            int nx = x + orth_dx[i], ny = y + orth_dy[i];
-            while (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
-                int tsq = ny * 8 + nx;
-                if (bb.black_all & (1ULL << tsq)) break;
-                if (bb.white_all & (1ULL << tsq)) { moves.push_back({sq_idx, tsq}); break; }
-                nx += orth_dx[i]; ny += orth_dy[i];
-            }
+    std::uint64_t rook_sliders = bb.black_rooks | bb.black_queens;
+    while (rook_sliders) {
+        const int from = __builtin_ctzll(rook_sliders); rook_sliders &= rook_sliders - 1;
+        std::uint64_t targets = rook_attacks(from, bb.all_pieces) & bb.white_all;
+        while (targets) {
+            moves.push_back({from, __builtin_ctzll(targets)});
+            targets &= targets - 1;
         }
     }
 
@@ -782,38 +761,24 @@ MoveList generate_white_moves(const Bitboard &bb, const Gamestate &state) {
     }
 
     // Bishops + queens (diagonals)
-    const int diag_dx[4] = {1,1,-1,-1}, diag_dy[4] = {1,-1,1,-1};
-    uint64_t diag_sliders = bb.white_bishops | bb.white_queens;
-    while (diag_sliders) {
-        int sq = __builtin_ctzll(diag_sliders); diag_sliders &= diag_sliders - 1;
-        int x = sq % 8, y = sq / 8;
-        for (int i = 0; i < 4; i++) {
-            int nx = x + diag_dx[i], ny = y + diag_dy[i];
-            while (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
-                int tsq = ny * 8 + nx;
-                if (bb.white_all & (1ULL << tsq)) break;
-                moves.push_back({sq, tsq});
-                if (bb.black_all & (1ULL << tsq)) break;
-                nx += diag_dx[i]; ny += diag_dy[i];
-            }
+    std::uint64_t bishop_sliders = bb.white_bishops | bb.white_queens;
+    while (bishop_sliders) {
+        const int from = __builtin_ctzll(bishop_sliders); bishop_sliders &= bishop_sliders - 1;
+        std::uint64_t targets = bishop_attacks(from, bb.all_pieces) & ~bb.white_all;
+        while (targets) {
+            moves.push_back({from, __builtin_ctzll(targets)});
+            targets &= targets - 1;
         }
     }
 
     // Rooks + queens (orthogonals)
-    const int orth_dx[4] = {1,-1,0,0}, orth_dy[4] = {0,0,1,-1};
-    uint64_t orth_sliders = bb.white_rooks | bb.white_queens;
-    while (orth_sliders) {
-        int sq = __builtin_ctzll(orth_sliders); orth_sliders &= orth_sliders - 1;
-        int x = sq % 8, y = sq / 8;
-        for (int i = 0; i < 4; i++) {
-            int nx = x + orth_dx[i], ny = y + orth_dy[i];
-            while (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
-                int tsq = ny * 8 + nx;
-                if (bb.white_all & (1ULL << tsq)) break;
-                moves.push_back({sq, tsq});
-                if (bb.black_all & (1ULL << tsq)) break;
-                nx += orth_dx[i]; ny += orth_dy[i];
-            }
+    std::uint64_t rook_sliders = bb.white_rooks | bb.white_queens;
+    while (rook_sliders) {
+        const int from = __builtin_ctzll(rook_sliders); rook_sliders &= rook_sliders - 1;
+        std::uint64_t targets = rook_attacks(from, bb.all_pieces) & ~bb.white_all;
+        while (targets) {
+            moves.push_back({from, __builtin_ctzll(targets)});
+            targets &= targets - 1;
         }
     }
 
@@ -881,38 +846,24 @@ MoveList generate_black_moves(const Bitboard &bb, const Gamestate &state) {
     }
 
     // Bishops + queens (diagonals)
-    const int diag_dx[4] = {1,1,-1,-1}, diag_dy[4] = {1,-1,1,-1};
-    uint64_t diag_sliders = bb.black_bishops | bb.black_queens;
-    while (diag_sliders) {
-        int sq = __builtin_ctzll(diag_sliders); diag_sliders &= diag_sliders - 1;
-        int x = sq % 8, y = sq / 8;
-        for (int i = 0; i < 4; i++) {
-            int nx = x + diag_dx[i], ny = y + diag_dy[i];
-            while (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
-                int tsq = ny * 8 + nx;
-                if (bb.black_all & (1ULL << tsq)) break;
-                moves.push_back({sq, tsq});
-                if (bb.white_all & (1ULL << tsq)) break;
-                nx += diag_dx[i]; ny += diag_dy[i];
-            }
+    std::uint64_t bishop_sliders = bb.black_bishops | bb.black_queens;
+    while (bishop_sliders) {
+        const int from = __builtin_ctzll(bishop_sliders); bishop_sliders &= bishop_sliders - 1;
+        std::uint64_t targets = bishop_attacks(from, bb.all_pieces) & ~bb.black_all;
+        while (targets) {
+            moves.push_back({from, __builtin_ctzll(targets)});
+            targets &= targets - 1;
         }
     }
 
     // Rooks + queens (orthogonals)
-    const int orth_dx[4] = {1,-1,0,0}, orth_dy[4] = {0,0,1,-1};
-    uint64_t orth_sliders = bb.black_rooks | bb.black_queens;
-    while (orth_sliders) {
-        int sq = __builtin_ctzll(orth_sliders); orth_sliders &= orth_sliders - 1;
-        int x = sq % 8, y = sq / 8;
-        for (int i = 0; i < 4; i++) {
-            int nx = x + orth_dx[i], ny = y + orth_dy[i];
-            while (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
-                int tsq = ny * 8 + nx;
-                if (bb.black_all & (1ULL << tsq)) break;
-                moves.push_back({sq, tsq});
-                if (bb.white_all & (1ULL << tsq)) break;
-                nx += orth_dx[i]; ny += orth_dy[i];
-            }
+    std::uint64_t rook_sliders = bb.black_rooks | bb.black_queens;
+    while (rook_sliders) {
+        const int from = __builtin_ctzll(rook_sliders); rook_sliders &= rook_sliders - 1;
+        std::uint64_t targets = rook_attacks(from, bb.all_pieces) & ~bb.black_all;
+        while (targets) {
+            moves.push_back({from, __builtin_ctzll(targets)});
+            targets &= targets - 1;
         }
     }
 
@@ -1525,7 +1476,7 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
                 moves_searched++;
                 bool quiet = !(bb.all_pieces & (1ULL << to_sq));
                 int score;
-                //late move reductions: if its a quiet move dont search as deep
+                //late move reductions: if its a quiet move dont search as deep                
                 if (depth >= 3 && moves_searched > 4 && quiet && !in_check && !white_king_checked(new_bb)) {
                     score = minmax(new_bb, new_state, true, depth-2, alpha, beta, ply + 1);
                     if (score < beta) score = minmax(new_bb, new_state, true, depth-1, alpha, beta, ply + 1);
