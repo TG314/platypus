@@ -1,3 +1,4 @@
+// platypus2.6: platypus2.4 with futility pruning, better quiescence and new evaluation terms
 #include <string>
 #include <utility>
 #include <stdlib.h>
@@ -1152,6 +1153,77 @@ int mop_up(const Bitboard &bb) {
     return white_wins ? bonus : -bonus;
 }
 
+// ---- bishop pair, rook files, mobility, king safety ----
+inline std::uint64_t knight_targets(std::uint64_t b) {
+    return ((b & ~FILE_H) << 17) | ((b & ~FILE_A) << 15) | ((b & ~(FILE_G | FILE_H)) << 10) | ((b & ~(FILE_A | FILE_B)) << 6)
+         | ((b & ~FILE_A) >> 17) | ((b & ~FILE_H) >> 15) | ((b & ~(FILE_A | FILE_B)) >> 10) | ((b & ~(FILE_G | FILE_H)) >> 6);
+}
+
+// adds one side's terms to mg/eg (from that side's point of view)
+void side_extras(const Bitboard &bb, bool white, int &mg, int &eg) {
+    const std::uint64_t own      = white ? bb.white_all     : bb.black_all;
+    const std::uint64_t pawns    = white ? bb.white_pawns   : bb.black_pawns;
+    const std::uint64_t knights  = white ? bb.white_knights : bb.black_knights;
+    const std::uint64_t bishops  = white ? bb.white_bishops : bb.black_bishops;
+    const std::uint64_t rooks    = white ? bb.white_rooks   : bb.black_rooks;
+    const std::uint64_t queens   = white ? bb.white_queens  : bb.black_queens;
+    const std::uint64_t enemy_pawns = white ? bb.black_pawns : bb.white_pawns;
+    const std::uint64_t enemy_king  = white ? bb.black_kings : bb.white_kings;
+    const std::uint64_t enemy_pawn_attacks = white
+        ? ((enemy_pawns & ~FILE_A) >> 9) | ((enemy_pawns & ~FILE_H) >> 7)
+        : ((enemy_pawns & ~FILE_H) << 9) | ((enemy_pawns & ~FILE_A) << 7);
+    const std::uint64_t safe = ~own & ~enemy_pawn_attacks;
+
+    const std::uint64_t row = enemy_king | ((enemy_king & ~FILE_H) << 1) | ((enemy_king & ~FILE_A) >> 1);
+    const std::uint64_t king_zone = row | (row << 8) | (row >> 8);
+    int attackers = 0, units = 0;
+
+    // mobility is counted relative to an average piece, so it does not change material values
+    auto piece = [&](std::uint64_t targets, int average, int mg_weight, int eg_weight, int attack_weight) {
+        const int n = __builtin_popcountll(targets & safe) - average;
+        mg += n * mg_weight;
+        eg += n * eg_weight;
+        if (targets & king_zone) { attackers++; units += attack_weight; }
+    };
+
+    for (std::uint64_t b = knights; b; b &= b - 1)
+        piece(knight_targets(b & (0 - b)), 4, 4, 4, 2);
+    for (std::uint64_t b = bishops; b; b &= b - 1)
+        piece(bishop_attacks(__builtin_ctzll(b), bb.all_pieces), 6, 4, 4, 2);
+    for (std::uint64_t b = rooks; b; b &= b - 1) {
+        const int sq = __builtin_ctzll(b);
+        piece(rook_attacks(sq, bb.all_pieces), 7, 2, 3, 3);
+        const std::uint64_t file = FILE_A << (sq % 8);
+        if (!(pawns & file)) {
+            const bool open = !(enemy_pawns & file);
+            mg += open ? 25 : 12;
+            eg += open ? 10 : 6;
+        }
+    }
+    for (std::uint64_t b = queens; b; b &= b - 1) {
+        const int sq = __builtin_ctzll(b);
+        piece(bishop_attacks(sq, bb.all_pieces) | rook_attacks(sq, bb.all_pieces), 13, 1, 2, 5);
+    }
+
+    if (__builtin_popcountll(bishops) >= 2) { mg += 25; eg += 45; }
+
+    // several pieces aimed at the enemy king are worth much more than one
+    if (attackers >= 2) mg += std::min(units * units, 200);
+
+    // pawn shield in front of a king that is still at the back
+    const int king = __builtin_ctzll(white ? bb.white_kings : bb.black_kings);
+    const int rank = white ? king / 8 : 7 - king / 8;
+    if (rank <= 1) {
+        for (int f = std::max(0, king % 8 - 1); f <= std::min(7, king % 8 + 1); f++) {
+            const std::uint64_t file = FILE_A << f;
+            const std::uint64_t near = white ? file & (0xFFFFULL << (8 * (king / 8 + 1)))
+                                             : file & (0xFFFFULL << (8 * (king / 8 - 2)));
+            if (pawns & near) mg += 10;
+            else if (!(pawns & file)) mg -= 15;
+        }
+    }
+}
+
 int evaluate(const Bitboard &bb, bool endgame, const Gamestate &state) {
     (void)endgame;
     int mg_score = 0, eg_score = 0;
@@ -1195,6 +1267,12 @@ int evaluate(const Bitboard &bb, bool endgame, const Gamestate &state) {
         mg_score -= 10 * extra;
         eg_score -= 20 * extra;
     }
+
+    int white_mg = 0, white_eg = 0, black_mg = 0, black_eg = 0;
+    side_extras(bb, true, white_mg, white_eg);
+    side_extras(bb, false, black_mg, black_eg);
+    mg_score += white_mg - black_mg;
+    eg_score += white_eg - black_eg;
 
     int phase = game_phase(bb);
     mg_score += castling_evaluation(state);
@@ -1271,6 +1349,69 @@ void order_moves(const Bitboard &bb, MoveList &list, int tt_from = -1, int tt_to
     }
 }
 
+// ---- static exchange evaluation ----
+const int SEE_VALUE[6] = {100, 320, 330, 500, 900, 20000};
+
+inline std::uint64_t attackers_to(int sq, std::uint64_t occupied, const Bitboard &bb) {
+    const std::uint64_t bit = 1ULL << sq;
+    const std::uint64_t knight_zone =
+          ((bit & ~FILE_H) << 17) | ((bit & ~FILE_A) << 15) | ((bit & ~(FILE_G | FILE_H)) << 10) | ((bit & ~(FILE_A | FILE_B)) << 6)
+        | ((bit & ~FILE_A) >> 17) | ((bit & ~FILE_H) >> 15) | ((bit & ~(FILE_A | FILE_B)) >> 10) | ((bit & ~(FILE_G | FILE_H)) >> 6);
+    const std::uint64_t row = bit | ((bit & ~FILE_H) << 1) | ((bit & ~FILE_A) >> 1);
+    const std::uint64_t king_zone = (row | (row << 8) | (row >> 8)) & ~bit;
+    const std::uint64_t white_pawn_from = ((bit & ~FILE_A) >> 9) | ((bit & ~FILE_H) >> 7);
+    const std::uint64_t black_pawn_from = ((bit & ~FILE_H) << 9) | ((bit & ~FILE_A) << 7);
+    return ((white_pawn_from & bb.white_pawns) | (black_pawn_from & bb.black_pawns)
+          | (knight_zone & (bb.white_knights | bb.black_knights))
+          | (king_zone & (bb.white_kings | bb.black_kings))
+          | (bishop_attacks(sq, occupied) & (bb.white_bishops | bb.black_bishops | bb.white_queens | bb.black_queens))
+          | (rook_attacks(sq, occupied) & (bb.white_rooks | bb.black_rooks | bb.white_queens | bb.black_queens))) & occupied;
+}
+
+inline int see_type(const Bitboard &bb, std::uint64_t bit) {
+    if ((bb.white_pawns | bb.black_pawns) & bit) return 0;
+    if ((bb.white_knights | bb.black_knights) & bit) return 1;
+    if ((bb.white_bishops | bb.black_bishops) & bit) return 2;
+    if ((bb.white_rooks | bb.black_rooks) & bit) return 3;
+    if ((bb.white_queens | bb.black_queens) & bit) return 4;
+    return 5;
+}
+
+// material the capturing side comes out with if both sides keep recapturing sensibly
+int see(const Bitboard &bb, int from, int to, bool white) {
+    std::uint64_t occupied = bb.all_pieces;
+    int gain[32], d = 0;
+    const std::uint64_t to_bit = 1ULL << to;
+    if (occupied & to_bit) gain[0] = SEE_VALUE[see_type(bb, to_bit)];
+    else {                                   // en passant
+        gain[0] = SEE_VALUE[0];
+        occupied ^= 1ULL << (white ? to - 8 : to + 8);
+    }
+    std::uint64_t from_bit = 1ULL << from;
+    bool side = white;
+    while (true) {
+        const int piece = see_type(bb, from_bit);
+        occupied ^= from_bit;
+        side = !side;
+        const std::uint64_t attackers = attackers_to(to, occupied, bb) & (side ? bb.white_all : bb.black_all);
+        if (!attackers || d >= 31) break;
+        // cheapest attacker recaptures
+        const std::uint64_t groups[6] = {bb.white_pawns | bb.black_pawns, bb.white_knights | bb.black_knights,
+            bb.white_bishops | bb.black_bishops, bb.white_rooks | bb.black_rooks,
+            bb.white_queens | bb.black_queens, bb.white_kings | bb.black_kings};
+        int next = 0;
+        while (!(attackers & groups[next])) next++;
+        // a king may not capture a defended piece
+        if (next == 5 && (attackers_to(to, occupied, bb) & (side ? bb.black_all : bb.white_all))) break;
+        d++;
+        gain[d] = SEE_VALUE[piece] - gain[d - 1];
+        from_bit = attackers & groups[next];
+        from_bit &= 0 - from_bit;
+    }
+    while (d > 0) { gain[d - 1] = -std::max(-gain[d - 1], gain[d]); d--; }
+    return gain[0];
+}
+
 int quiescence(const Bitboard &bb, const Gamestate &state, bool white, int alpha, int beta, int depth, int ply) {
     nodes_searched++;
     if (depth >= QUIESCENCE_MAX_DEPTH)
@@ -1278,8 +1419,9 @@ int quiescence(const Bitboard &bb, const Gamestate &state, bool white, int alpha
 
     bool in_check = white ? white_king_checked(bb) : black_king_checked(bb);
 
+    int stand_pat = 0;
     if (!in_check) {
-        int stand_pat = evaluate(bb, is_endgame(bb), state);
+        stand_pat = evaluate(bb, is_endgame(bb), state);
         if (white) {
             if (stand_pat >= beta) return stand_pat;
             alpha = std::max(alpha, stand_pat);
@@ -1297,6 +1439,19 @@ int quiescence(const Bitboard &bb, const Gamestate &state, bool white, int alpha
 
     int legal_moves = 0;
     for (const auto &m : moves) {
+        if (!in_check) {
+            const std::uint64_t to_bit = 1ULL << m.second;
+            const bool promotion = (m.second / 8 == 0 || m.second / 8 == 7)
+                && ((bb.white_pawns | bb.black_pawns) & (1ULL << m.first));
+            if (!promotion) {
+                // delta pruning: even winning this piece could not reach the window
+                const int best_gain = (bb.all_pieces & to_bit ? SEE_VALUE[see_type(bb, to_bit)] : SEE_VALUE[0]) + 200;
+                if (!is_endgame(bb) && (white ? stand_pat + best_gain <= alpha : stand_pat - best_gain >= beta))
+                    continue;
+                // skip captures that lose material
+                if (see(bb, m.first, m.second, white) < 0) continue;
+            }
+        }
         auto result = white ? make_white_move(bb, state, m.first, m.second)
                             : make_black_move(bb, state, m.first, m.second);
         if (white ? white_king_checked(result.first) : black_king_checked(result.first))
@@ -1359,6 +1514,17 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
             : TT_EXACT;
         return score;
 
+    }
+
+    // reverse futility pruning: near the leaves, a position already far outside
+    // the window is very unlikely to come back inside it
+    const std::uint64_t own_pieces = white ? bb.white_all & ~(bb.white_pawns | bb.white_kings)
+                                           : bb.black_all & ~(bb.black_pawns | bb.black_kings);
+    if (!in_check && depth <= 4 && own_pieces && std::abs(alpha) < MATE_BOUND && std::abs(beta) < MATE_BOUND) {
+        const int margin = 120 * depth;
+        const int static_score = evaluate(bb, is_endgame(bb), state);
+        if (white && static_score - margin >= beta)  return static_score - margin;
+        if (!white && static_score + margin <= alpha) return static_score + margin;
     }
 
     SeenGuard guard(h);
