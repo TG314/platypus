@@ -1,11 +1,3 @@
-// Platypus 2.4 - UCI chess engine
-// Build: g++ -O3 -march=native -std=c++17 -pthread platypus2.4.cpp -o platypus
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <cstdint>
-#include <mutex>
-#include <thread>
 #include <string>
 #include <utility>
 #include <stdlib.h>
@@ -17,35 +9,7 @@
 #include <future> 
 #include <random>
 #include <unordered_map>
-std::uint64_t nodes_searched = 0;
-
-// ---- search control, shared between the input thread and the search thread ----
-const int MAX_DEPTH = 64;
-std::atomic<bool> stop_requested{false};
-std::atomic<bool> pondering{false};
-std::atomic<long long> search_start_ms{0};   // for the info lines
-std::atomic<long long> clock_start_ms{0};    // for time limits (reset by ponderhit)
-std::mutex wait_mutex;
-std::condition_variable wait_cv;
-// only touched by the search thread
-long long hard_limit_ms = -1;
-std::uint64_t node_limit = 0;
-bool can_abort = false;
-int seldepth = 0;
-struct SearchAborted {};
-
-long long now_ms();
-
-// called once per node
-inline void count_node(int ply) {
-    nodes_searched++;
-    if (ply > seldepth) seldepth = ply;
-    if (!can_abort) return;
-    if (node_limit && nodes_searched >= node_limit) throw SearchAborted{};
-    if (nodes_searched & 1023) return;
-    if (stop_requested) throw SearchAborted{};
-    if (hard_limit_ms >= 0 && !pondering && now_ms() - clock_start_ms >= hard_limit_ms) throw SearchAborted{};
-}
+long long nodes_searched = 0;
 
 const std::uint64_t RANK_1 = 0xFF;
 const std::uint64_t RANK_2 = 0xFF00;
@@ -76,9 +40,21 @@ inline void init_passed_pawn_masks() {
     }
 }
 const int MATE_SCORE = 100000;
+const std::string FILES = "abcdefgh";
 const std::uint16_t PIECE_VALUES[6] = {100, 320, 330, 500, 900, 0};
 const int QUIESCENCE_MAX_DEPTH = 12;
 int root_depth = 0;
+
+const std::string SQUARES[64] = {
+    "a1", "b1", "c1", "d1", "e1", "f1", "g1", "h1",
+    "a2", "b2", "c2", "d2", "e2", "f2", "g2", "h2",
+    "a3", "b3", "c3", "d3", "e3", "f3", "g3", "h3",
+    "a4", "b4", "c4", "d4", "e4", "f4", "g4", "h4",
+    "a5", "b5", "c5", "d5", "e5", "f5", "g5", "h5",
+    "a6", "b6", "c6", "d6", "e6", "f6", "g6", "h6",
+    "a7", "b7", "c7", "d7", "e7", "f7", "g7", "h7",
+    "a8", "b8", "c8", "d8", "e8", "f8", "g8", "h8"
+};
 
 using namespace std;
 
@@ -237,7 +213,6 @@ void innit_zorbrist(){
 
 struct Move {
     int first, second;   // from, to
-    char promo = 0;      // 'q', 'r', 'b', 'n' (0 = none; the search always queens)
     bool operator==(const Move &o) const { return first == o.first && second == o.second; }
 };
 
@@ -332,9 +307,8 @@ struct TTEntry {
     int best_to = -1;
 };
 
-const int DEFAULT_HASH_MB = 128;
-const int MAX_HASH_MB = 4096;
-std::vector<TTEntry> transposition_table;
+const int TT_SIZE = 1 << 22; 
+TTEntry transposition_table[TT_SIZE];
 
 std::vector<std::uint64_t> seen_positions;   // game so far, plus the line being searched
 
@@ -343,26 +317,33 @@ struct SeenGuard {
     ~SeenGuard() { seen_positions.pop_back(); }
 };
 
-void clear_tt();   // defined after the killer and history tables
-
-void resize_tt(int megabytes) {
-    const std::size_t bytes = std::size_t(megabytes) * 1024 * 1024;
-    std::size_t entries = 1;
-    while (entries * 2 * sizeof(TTEntry) <= bytes) entries *= 2;
-    transposition_table.clear();
-    transposition_table.shrink_to_fit();
-    transposition_table.resize(entries);
-}
-
-int hashfull() {   // permille, sampled
-    const std::size_t sample = std::min<std::size_t>(1000, transposition_table.size());
-    std::size_t used = 0;
-    for (std::size_t i = 0; i < sample; i++) used += transposition_table[i].depth >= 0;
-    return int(used * 1000 / sample);
+inline void clear_tt() {
+    seen_positions.clear();
+    std::fill(std::begin(transposition_table), std::end(transposition_table), TTEntry());
 }
 
 inline TTEntry* tt_lookup(std::uint64_t h) {
-    return &transposition_table[h & (transposition_table.size() - 1)];
+    return &transposition_table[h & (TT_SIZE - 1)];
+}
+
+std::pair<char, std::int8_t> sq(std::uint8_t s[2]){
+    int n = sizeof(FILES) / sizeof(FILES[0]);
+    for (int idx = 0; idx < n; idx++){
+        if (s[0] == FILES[idx]){
+            return {FILES[idx], int(s[1]) - 1};
+        }
+    }
+    return {' ', -1};
+}
+
+std::string sq_to_str(char pos[]) {
+    if (pos == nullptr || pos[0] < 'a' || pos[0] > 'h' || pos[1] < '1' || pos[1] > '8') {
+        return "";
+    }
+
+    const int file = pos[0] - 'a';
+    const int rank = pos[1] - '1';
+    return SQUARES[file + rank * 8];
 }
 
 int inbounds(int x, int y){
@@ -910,13 +891,7 @@ MoveList generate_black_moves(const Bitboard &bb, const Gamestate &state) {
 
 
 
-// squares directly left and right of sq
-inline std::uint64_t neighbours(int sq) {
-    const std::uint64_t bit = 1ULL << sq;
-    return ((bit << 1) & ~FILE_A) | ((bit >> 1) & ~FILE_H);
-}
-
-std::pair<Bitboard,Gamestate> make_white_move(const Bitboard &bb, const Gamestate &state, int from_sq, int to_sq, char promo = 0) {
+std::pair<Bitboard,Gamestate> make_white_move(const Bitboard &bb, const Gamestate &state, int from_sq, int to_sq) {
     Bitboard new_bb = bb;
     Gamestate new_state = state;
 
@@ -943,10 +918,7 @@ std::pair<Bitboard,Gamestate> make_white_move(const Bitboard &bb, const Gamestat
         //promotion
         if (to_y == 7) {
             new_bb.white_pawns &= ~to_bit; // Remove pawn from promotion square
-            if (promo == 'r')      new_bb.white_rooks   |= to_bit;
-            else if (promo == 'b') new_bb.white_bishops |= to_bit;
-            else if (promo == 'n') new_bb.white_knights |= to_bit;
-            else                   new_bb.white_queens  |= to_bit;
+            new_bb.white_queens |= to_bit; // Promote to queen (for simplicity, always promote to queen)
         }
     } else if (bb.white_knights & from_bit) {
         new_bb.white_knights &= ~from_bit;
@@ -1010,7 +982,7 @@ std::pair<Bitboard,Gamestate> make_white_move(const Bitboard &bb, const Gamestat
     new_state.white_to_move = !state.white_to_move;
     new_state.en_passant_target = -1; // Clear en passant target by default
     if (bb.white_pawns & from_bit) {
-        if (to_y == from_y + 2 && (bb.black_pawns & neighbours(to_sq))) {
+        if (to_y == from_y + 2) {
             new_state.en_passant_target = from_sq + 8; // Set en passant target square
         }
     }
@@ -1021,7 +993,7 @@ std::pair<Bitboard,Gamestate> make_white_move(const Bitboard &bb, const Gamestat
 }
 
 
-std::pair<Bitboard,Gamestate> make_black_move(const Bitboard &bb, const Gamestate &state, int from_sq, int to_sq, char promo = 0) {
+std::pair<Bitboard,Gamestate> make_black_move(const Bitboard &bb, const Gamestate &state, int from_sq, int to_sq) {
     Bitboard new_bb = bb;
     Gamestate new_state = state;
     std::uint64_t from_bit = 1ULL << from_sq;
@@ -1045,10 +1017,7 @@ std::pair<Bitboard,Gamestate> make_black_move(const Bitboard &bb, const Gamestat
         //promotion
         if (to_y == 0) {
             new_bb.black_pawns &= ~to_bit; // Remove pawn from promotion square
-            if (promo == 'r')      new_bb.black_rooks   |= to_bit;
-            else if (promo == 'b') new_bb.black_bishops |= to_bit;
-            else if (promo == 'n') new_bb.black_knights |= to_bit;
-            else                   new_bb.black_queens  |= to_bit;
+            new_bb.black_queens |= to_bit; // Promote to queen (for simplicity, always promote to queen)
         }
     } else if (bb.black_knights & from_bit) {
         new_bb.black_knights &= ~from_bit;
@@ -1109,7 +1078,7 @@ std::pair<Bitboard,Gamestate> make_black_move(const Bitboard &bb, const Gamestat
     new_state.white_to_move = !state.white_to_move;
     new_state.en_passant_target = -1; // Clear en passant target by default
     if (bb.black_pawns & from_bit) {
-        if (to_y == from_y - 2 && (bb.white_pawns & neighbours(to_sq))) {
+        if (to_y == from_y - 2) {
             new_state.en_passant_target = from_sq - 8; // Set en passant target square
         }
     }
@@ -1135,23 +1104,6 @@ bool is_passed_pawn(int sq_idx, const Bitboard &bb, bool white) {
         return !(bb.white_pawns & ahead_mask);
     }
 }
-
-int doubled_pawn_penalty(const Bitboard &bb) {
-    int score = 0;
-    const std::uint64_t FILE_A = 0x0101010101010101ULL;
-
-    for (int x = 0; x < 8; ++x) {
-        std::uint64_t file_mask = FILE_A << x; 
-        if (__builtin_popcountll(bb.white_pawns & file_mask) > 1) {
-            score += -10;
-        }
-        if (__builtin_popcountll(bb.black_pawns & file_mask) > 1) {
-            score += 10; 
-        }
-    }
-    return score;
-}
-
 
 // index 0-5: P N B R Q K
 inline int piece_type_index(char p) {
@@ -1210,9 +1162,13 @@ int evaluate(const Bitboard &bb, bool endgame, const Gamestate &state) {
             int sign = white ? 1 : -1;
             mg_score += sign * (MG_VALUE[piece_idx] + pesto_lookup(mg_table, sq, white));
             eg_score += sign * (EG_VALUE[piece_idx] + pesto_lookup(eg_table, sq, white));
-            if (piece_idx == 0) { // pawn-specific extras, kept from the old eval
-                if (white) { if (is_passed_pawn(sq, bb, true))  mg_score += 80 + 10 * (sq / 8), eg_score += 80 + 10 * (sq / 8); }
-                else       { if (is_passed_pawn(sq, bb, false)) mg_score -= 80 + 10 * (7 - sq / 8), eg_score -= 80 + 10 * (7 - sq / 8); }
+            if (piece_idx == 0 && is_passed_pawn(sq, bb, white)) {
+                // by rank, counted from the pawn's own side
+                static const int PASSED_MG[8] = {0, 5, 10, 15, 30, 55, 90, 0};
+                static const int PASSED_EG[8] = {0, 15, 20, 35, 60, 100, 160, 0};
+                const int r = white ? sq / 8 : 7 - sq / 8;
+                mg_score += sign * PASSED_MG[r];
+                eg_score += sign * PASSED_EG[r];
             }
         }
     };
@@ -1231,11 +1187,19 @@ int evaluate(const Bitboard &bb, bool endgame, const Gamestate &state) {
     accumulate(bb.black_queens,  4, MG_QUEEN_TABLE,  EG_QUEEN_TABLE,  false);
     accumulate(bb.black_kings,   5, MG_KING_TABLE,   EG_KING_TABLE,   false);
 
+    // doubled pawns: penalty for each extra pawn on a file
+    for (int f = 0; f < 8; ++f) {
+        const std::uint64_t file = FILE_A << f;
+        const int extra = std::max(0, __builtin_popcountll(bb.white_pawns & file) - 1)
+                        - std::max(0, __builtin_popcountll(bb.black_pawns & file) - 1);
+        mg_score -= 10 * extra;
+        eg_score -= 20 * extra;
+    }
+
     int phase = game_phase(bb);
     mg_score += castling_evaluation(state);
     int score = (mg_score * phase + eg_score * (TOTAL_PHASE - phase)) / TOTAL_PHASE;
 
-    score += doubled_pawn_penalty(bb);
     score += queen_development_pen(bb);
     score += mop_up(bb);
     return score;
@@ -1269,13 +1233,6 @@ int is_stalemate(const Bitboard &bb, const Gamestate &state) {
 
 Move killers[64][2];          // quiet moves that caused a cutoff at this depth
 int history_score[64][64];    // how often each quiet from/to has caused cutoffs
-
-void clear_tt() {
-    seen_positions.clear();
-    std::fill(transposition_table.begin(), transposition_table.end(), TTEntry());
-    for (auto &k : killers) k[0] = k[1] = Move{0, 0};
-    for (auto &row : history_score) for (int &h : row) h = 0;
-}
 
 void record_cutoff(const Bitboard &bb, const Move &m, int depth) {
     if (bb.all_pieces & (1ULL << m.second)) return;   // captures are ordered already
@@ -1315,7 +1272,7 @@ void order_moves(const Bitboard &bb, MoveList &list, int tt_from = -1, int tt_to
 }
 
 int quiescence(const Bitboard &bb, const Gamestate &state, bool white, int alpha, int beta, int depth, int ply) {
-    count_node(ply);
+    nodes_searched++;
     if (depth >= QUIESCENCE_MAX_DEPTH)
         return evaluate(bb, is_endgame(bb), state);
 
@@ -1368,7 +1325,7 @@ int score_to_tt(int s, int ply)   { return s > MATE_BOUND ? s + ply : s < -MATE_
 int score_from_tt(int s, int ply) { return s > MATE_BOUND ? s - ply : s < -MATE_BOUND ? s + ply : s; }
 
 int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, int alpha, int beta,int ply) {
-    count_node(ply);
+    nodes_searched++;
     bool in_check = white ? white_king_checked(bb) : black_king_checked(bb);
     if (in_check && ply < 2 * root_depth)
         depth++;
@@ -1394,7 +1351,6 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
 
     if (depth == 0) {
         int score = quiescence(bb, state, white, alpha, beta, 0, ply);
-        if (entry->hash != h) entry->best_from = entry->best_to = -1;
         entry->hash = h;
         entry->score = score_to_tt(score, ply);
         entry->depth = 0;
@@ -1442,7 +1398,6 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
                 int null_score = minmax(bb, null_state, !white, depth - 1 - R, beta - 1, beta,ply + 1);
                 if (null_score >= beta){
                     if (entry->hash != h || depth >= entry->depth) {
-                        if (entry->hash != h) entry->best_from = entry->best_to = -1;
                         entry->hash = h;
                         entry->score = score_to_tt(null_score, ply);
                         entry->depth = depth;
@@ -1495,7 +1450,6 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
                 int null_score = minmax(bb, null_state, !white, depth - 1 - R, alpha, alpha + 1, ply + 1);
                 if (null_score <= alpha) {
                     if (entry->hash != h || depth >= entry->depth) {
-                        if (entry->hash != h) entry->best_from = entry->best_to = -1;
                         entry->hash = h;
                         entry->score = score_to_tt(null_score, ply);
                         entry->depth = depth;
@@ -1538,510 +1492,278 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
 }
 
 
-// UCI engine info
-
-const char *ENGINE_NAME = "Platypus 2.4";
-const char *ENGINE_AUTHOR = "arctiX";   
-const char *START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-
-struct Position {
-    Bitboard bb;
-    Gamestate state;
-};
-
-struct Limits {
-    int depth = MAX_DEPTH;
-    std::uint64_t nodes = 0;               // 0 = no limit
-    int mate = 0;                          // stop once a mate in this many moves is found
-    long long soft_ms = -1, hard_ms = -1;  // -1 = no time limit
-    bool infinite = false;
-    std::vector<std::string> searchmoves;
-};
-
-long long now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-std::mutex output_mutex;
-void say(const std::string &line) {
-    std::lock_guard<std::mutex> lock(output_mutex);
-    std::cout << line << std::endl;
-}
-
-Position apply_move(const Position &p, const Move &m) {
-    auto r = p.state.white_to_move ? make_white_move(p.bb, p.state, m.first, m.second, m.promo)
-                                   : make_black_move(p.bb, p.state, m.first, m.second, m.promo);
-    return {r.first, r.second};
-}
-
-std::vector<Move> legal_moves(const Position &p, bool underpromotions) {
-    const bool white = p.state.white_to_move;
-    MoveList pseudo = white ? generate_white_moves(p.bb, p.state) : generate_black_moves(p.bb, p.state);
-    const std::uint64_t pawns = white ? p.bb.white_pawns : p.bb.black_pawns;
-    std::vector<Move> out;
-    for (Move m : pseudo) {
-        const Position next = apply_move(p, m);
-        if (white ? white_king_checked(next.bb) : black_king_checked(next.bb)) continue;
-        const bool promotes = (pawns & (1ULL << m.first)) && (m.second / 8 == 0 || m.second / 8 == 7);
-        if (!promotes) { out.push_back(m); continue; }
-        for (char piece : {'q', 'r', 'b', 'n'}) {
-            m.promo = piece;
-            out.push_back(m);
-            if (!underpromotions) break;
-        }
-    }
-    return out;
-}
-
-std::string move_to_uci(const Move &m) {
-    std::string s;
-    s += char('a' + m.first % 8);
-    s += char('1' + m.first / 8);
-    s += char('a' + m.second % 8);
-    s += char('1' + m.second / 8);
-    if (m.promo) s += m.promo;
-    return s;
-}
-
-bool find_move(const Position &p, const std::string &text, Move &out) {
-    for (const Move &m : legal_moves(p, true)) {
-        if (move_to_uci(m) == text) { out = m; return true; }
-    }
-    return false;
-}
-
-// Returns false (leaving p untouched) if the FEN cannot be used
-bool parse_fen(const std::string &fen, Position &p) {
-    std::stringstream ss(fen);
-    std::string pieces, colour, castling = "-", en_passant = "-";
-    if (!(ss >> pieces >> colour)) return false;
-    ss >> castling >> en_passant;
-    if (colour != "w" && colour != "b") return false;
-
-    Position n;
-    std::uint64_t boards[12] = {};
-    const std::string letters = "PNBRQKpnbrqk";
-    int rank = 7, file = 0;
-    for (char c : pieces) {
-        if (c == '/') {
-            if (file != 8) return false;
-            rank--;
-            file = 0;
-        } else if (c >= '1' && c <= '8') {
-            file += c - '0';
-        } else {
-            const auto piece = letters.find(c);
-            if (piece == std::string::npos || file > 7 || rank < 0) return false;
-            boards[piece] |= 1ULL << (rank * 8 + file);
-            file++;
-        }
-        if (file > 8) return false;
-    }
-    if (rank != 0 || file != 8) return false;
-    if (__builtin_popcountll(boards[5]) != 1 || __builtin_popcountll(boards[11]) != 1) return false;
-    if ((boards[0] | boards[6]) & (RANK_1 | RANK_8)) return false;
-
-    Bitboard &bb = n.bb;
-    bb.white_pawns = boards[0]; bb.white_knights = boards[1]; bb.white_bishops = boards[2];
-    bb.white_rooks = boards[3]; bb.white_queens  = boards[4]; bb.white_kings   = boards[5];
-    bb.black_pawns = boards[6]; bb.black_knights = boards[7]; bb.black_bishops = boards[8];
-    bb.black_rooks = boards[9]; bb.black_queens  = boards[10]; bb.black_kings  = boards[11];
-    bb.white_all = boards[0] | boards[1] | boards[2] | boards[3] | boards[4] | boards[5];
-    bb.black_all = boards[6] | boards[7] | boards[8] | boards[9] | boards[10] | boards[11];
-    bb.all_pieces = bb.white_all | bb.black_all;
-
-    Gamestate &state = n.state;
-    state.white_to_move = (colour == "w");
-    // a castling right only counts if the king and rook are still at home
-    const bool wk = bb.white_kings & (1ULL << 4), bk = bb.black_kings & (1ULL << 60);
-    state.castle[0] = wk && (bb.white_rooks & (1ULL << 7))  && castling.find('K') != std::string::npos;
-    state.castle[1] = wk && (bb.white_rooks & (1ULL << 0))  && castling.find('Q') != std::string::npos;
-    state.castle[2] = bk && (bb.black_rooks & (1ULL << 63)) && castling.find('k') != std::string::npos;
-    state.castle[3] = bk && (bb.black_rooks & (1ULL << 56)) && castling.find('q') != std::string::npos;
-
-    state.en_passant_target = -1;
-    const char ep_rank = state.white_to_move ? '6' : '3';
-    if (en_passant.size() == 2 && en_passant[0] >= 'a' && en_passant[0] <= 'h' && en_passant[1] == ep_rank) {
-        const int target = (en_passant[1] - '1') * 8 + (en_passant[0] - 'a');
-        // same rule as make_move: keep it only if a pawn could actually capture there
-        const int pawn_sq = state.white_to_move ? target - 8 : target + 8;
-        const std::uint64_t victim = state.white_to_move ? bb.black_pawns : bb.white_pawns;
-        const std::uint64_t takers = state.white_to_move ? bb.white_pawns : bb.black_pawns;
-        if ((victim & (1ULL << pawn_sq)) && (takers & neighbours(pawn_sq))) state.en_passant_target = target;
-    }
-
-    // the side that has just moved must not be in check
-    if (state.white_to_move ? black_king_checked(bb) : white_king_checked(bb)) return false;
-    p = n;
-    return true;
-}
-
-std::string score_to_uci(int score) {   // score from the side to move's point of view
-    if (score > MATE_BOUND)  return "mate " + std::to_string((MATE_SCORE - score + 1) / 2);
-    if (score < -MATE_BOUND) return "mate -" + std::to_string((MATE_SCORE + score + 1) / 2);
-    return "cp " + std::to_string(score);
-}
-
-// Follow the hash moves from the position after `first`
-std::vector<Move> extract_pv(const Position &root, const Move &first, int max_length) {
-    std::vector<Move> pv = {first};
-    Position p = apply_move(root, first);
-    std::vector<std::uint64_t> visited = {root.bb.hash(root.state)};
-    while ((int)pv.size() < max_length) {
-        const std::uint64_t h = p.bb.hash(p.state);
-        if (std::find(visited.begin(), visited.end(), h) != visited.end()) break;
-        visited.push_back(h);
-        const TTEntry *entry = tt_lookup(h);
-        if (entry->hash != h || entry->best_from < 0) break;
-        bool found = false;
-        for (const Move &m : legal_moves(p, false)) {
-            if (m.first == entry->best_from && m.second == entry->best_to) {
-                pv.push_back(m);
-                p = apply_move(p, m);
-                found = true;
-                break;
-            }
-        }
-        if (!found) break;
-    }
-    return pv;
-}
-
-void report(int depth, int score, const char *bound, const std::vector<Move> &pv) {
-    const long long elapsed = now_ms() - search_start_ms;
-    std::string line = "info depth " + std::to_string(depth)
-        + " seldepth " + std::to_string(std::max(depth, seldepth))
-        + " score " + score_to_uci(score) + bound
-        + " nodes " + std::to_string(nodes_searched)
-        + " nps " + std::to_string(nodes_searched * 1000 / std::max(1LL, elapsed))
-        + " hashfull " + std::to_string(hashfull())
-        + " time " + std::to_string(elapsed)
-        + " pv";
-    for (const Move &m : pv) line += " " + move_to_uci(m);
-    say(line);
-}
-
-// Iterative deepening with aspiration windows. Runs on the search thread.
-void run_search(Position root, std::vector<std::uint64_t> history, Limits limits) {
+std::tuple<int,int,int> best_move(const Bitboard &bb, const Gamestate &state, bool white, int max_depth) {
     const int INF = 1000000;
     const int INITIAL_DELTA = 50;
-    const bool white = root.state.white_to_move;
-    const int sign = white ? 1 : -1;
 
-    nodes_searched = 0;
-    seldepth = 0;
-    node_limit = limits.nodes;
-    hard_limit_ms = limits.hard_ms;
-    can_abort = false;
+    auto generate_legal = [&](bool side) {
+        MoveList moves = side ? generate_white_moves(bb, state) 
+                                                     : generate_black_moves(bb, state);
+        moves.count = std::remove_if(moves.begin(), moves.end(), [&](const Move &move) {
+            auto result = side ? make_white_move(bb, state, move.first, move.second)
+                               : make_black_move(bb, state, move.first, move.second);
+            return side ? white_king_checked(result.first) : black_king_checked(result.first);
+        }) - moves.begin();
+        return moves;
+    };
 
-    std::vector<Move> moves = legal_moves(root, false);
-    if (!limits.searchmoves.empty()) {
-        std::vector<Move> wanted;
-        for (const std::string &text : limits.searchmoves) {
-            Move m;
-            if (find_move(root, text, m)) wanted.push_back(m);
+    MoveList moves = generate_legal(white);
+    if (moves.empty()) return {-1, -1, -1};
+
+    // Against a lone king there are few pieces, so searching deeper is cheap
+    if (bb.white_all == bb.white_kings || bb.black_all == bb.black_kings)
+        max_depth = std::max(max_depth, 8);
+
+    seen_positions.push_back(bb.hash(state));
+
+    int best_from  = moves[0].first;
+    int best_to    = moves[0].second;
+    int best_score = white ? -INF : INF;
+    int delta      = INITIAL_DELTA;
+
+    for (int d = 1; d <= max_depth; ++d) {
+        root_depth = d;
+        // Place previous iteration's best move first for better cutoffs
+        auto it = std::find(moves.begin(), moves.end(), Move{best_from, best_to});
+        if (it != moves.end()) std::rotate(moves.begin(), it, it + 1);
+
+        int alpha = -INF;
+        int beta  = INF;
+        if (d > 2) {
+            alpha = best_score - delta;
+            beta  = best_score + delta;
         }
-        if (!wanted.empty()) moves = wanted;
-    }
+ 
+        while (true) {
+            const int window_alpha = alpha;
+            const int window_beta  = beta;
+            int iter_best_score = white ? -INF : INF;
+            int iter_best_from  = best_from;
+            int iter_best_to    = best_to;
+            int search_alpha = window_alpha;
+            int search_beta  = window_beta;
 
-    Move best = {-1, -1};
-    std::vector<Move> pv;
-
-    if (!moves.empty()) {
-        seen_positions = history;
-        seen_positions.push_back(root.bb.hash(root.state));
-        const std::size_t base_size = seen_positions.size();
-
-        // sensible first guess, in case we are stopped straight away
-        best = moves[0];
-        pv = {best};
-        int best_score = 0;
-        int delta = INITIAL_DELTA;
-
-        try {
-            for (int d = 1; d <= limits.depth; ++d) {
-                root_depth = d;
-                // Place previous iteration's best move first for better cutoffs
-                auto it = std::find(moves.begin(), moves.end(), best);
-                if (it != moves.end()) std::rotate(moves.begin(), it, it + 1);
-
-                int alpha = -INF, beta = INF;
-                if (d > 2) {
-                    alpha = best_score - delta;
-                    beta  = best_score + delta;
-                }
-
-                while (true) {
-                    const int window_alpha = alpha, window_beta = beta;
-                    int search_alpha = window_alpha, search_beta = window_beta;
-                    int iter_score = white ? -INF : INF;
-                    Move iter_best = best;
-                    int number = 0;
-
-                    for (const Move &m : moves) {
-                        number++;
-                        if (now_ms() - search_start_ms > 1000)
-                            say("info depth " + std::to_string(d) + " currmove " + move_to_uci(m)
-                                + " currmovenumber " + std::to_string(number));
-                        const Position next = apply_move(root, m);
-                        const int v = minmax(next.bb, next.state, !white, d - 1, search_alpha, search_beta, 1);
-                        if (white ? v > iter_score : v < iter_score) {
-                            iter_score = v;
-                            iter_best = m;
-                        }
-                        if (white) search_alpha = std::max(search_alpha, v);
-                        else       search_beta  = std::min(search_beta, v);
-                        if (search_beta <= search_alpha) break;
+            for (const auto &m : moves) {
+                int v;
+                if (white) {
+                    auto result = make_white_move(bb, state, m.first, m.second);
+                    v = minmax(result.first, result.second, false, d - 1, search_alpha, search_beta, 1);
+                    if (v > iter_best_score) {
+                        iter_best_score = v;
+                        iter_best_from  = m.first;
+                        iter_best_to    = m.second;
                     }
-
-                    if (iter_score <= window_alpha) {
-                        // Fail-low: widen window downward and re-search
-                        report(d, sign * iter_score, white ? " upperbound" : " lowerbound", pv);
-                        alpha = window_alpha - delta;
-                        beta  = window_beta;
-                        delta *= 2;
-                    } else if (iter_score >= window_beta) {
-                        // Fail-high: widen window upward and re-search
-                        report(d, sign * iter_score, white ? " lowerbound" : " upperbound", pv);
-                        alpha = window_alpha;
-                        beta  = window_beta + delta;
-                        delta *= 2;
-                    } else {
-                        best_score = iter_score;
-                        best = iter_best;
-                        delta = INITIAL_DELTA;
-                        break;
+                    if (v > search_alpha) search_alpha = v;
+                    if (search_beta <= search_alpha) break;
+                } else {
+                    auto result = make_black_move(bb, state, m.first, m.second);
+                    v = minmax(result.first, result.second, true, d - 1, search_alpha, search_beta, 1);
+                    if (v < iter_best_score) {
+                        iter_best_score = v;
+                        iter_best_from  = m.first;
+                        iter_best_to    = m.second;
                     }
-                }
-
-                pv = extract_pv(root, best, d);
-                report(d, sign * best_score, "", pv);
-                can_abort = true;   // depth 1 is done, so there is a searched move to play
-
-                if (stop_requested) break;
-                if (node_limit && nodes_searched >= node_limit) break;
-                const int stm_score = sign * best_score;
-                if (limits.mate && stm_score > MATE_BOUND && (MATE_SCORE - stm_score + 1) / 2 <= limits.mate) break;
-                if (!pondering && limits.soft_ms >= 0) {
-                    // a new iteration is unlikely to finish once half the budget has gone
-                    if (moves.size() == 1 || now_ms() - clock_start_ms >= limits.soft_ms / 2) break;
+                    if (v < search_beta) search_beta = v;
+                    if (search_beta <= search_alpha) break;
                 }
             }
-        } catch (const SearchAborted &) {
-            seen_positions.resize(base_size);
-        }
-    }
 
-    // "go infinite" and "go ponder" must not answer until told to
-    {
-        std::unique_lock<std::mutex> lock(wait_mutex);
-        wait_cv.wait(lock, [&] { return stop_requested || (!pondering && !limits.infinite); });
-    }
-
-    if (best.first < 0) {
-        say("info depth 0 score " + std::string((white ? white_king_checked(root.bb) : black_king_checked(root.bb)) ? "mate 0" : "cp 0"));
-        say("bestmove 0000");
-        return;
-    }
-    std::string line = "bestmove " + move_to_uci(best);
-    if (pv.size() > 1 && pv[0] == best) line += " ponder " + move_to_uci(pv[1]);
-    say(line);
-}
-
-std::uint64_t perft(const Position &p, int depth) {
-    if (depth == 0) return 1;
-    std::uint64_t total = 0;
-    for (const Move &m : legal_moves(p, true)) total += perft(apply_move(p, m), depth - 1);
-    return total;
-}
-
-class Engine {
-    Position position;
-    std::vector<std::uint64_t> history;   // positions before the current one
-    std::thread worker;
-    bool worker_is_unbounded = false;     // infinite or ponder
-    int move_overhead_ms = 30;
-
-    void set_flags_and_wake(bool stop, bool ponder) {
-        {
-            std::lock_guard<std::mutex> lock(wait_mutex);
-            stop_requested = stop;
-            pondering = ponder;
-        }
-        wait_cv.notify_all();
-    }
-
-    void wait_for_search() {
-        if (worker.joinable()) worker.join();
-    }
-
-    void stop_search() {
-        set_flags_and_wake(true, false);
-        wait_for_search();
-    }
-
-    void set_position(std::istringstream &in) {
-        std::string token, fen;
-        in >> token;
-        if (token == "startpos") {
-            fen = START_FEN;
-            in >> token;               // "moves", if present
-        } else if (token == "fen") {
-            token.clear();
-            std::string field;
-            while (in >> field && field != "moves") fen += field + " ";
-            token = field;
-        } else {
-            return;
-        }
-
-        if (!parse_fen(fen, position)) {
-            say("info string invalid FEN, position unchanged");
-            return;
-        }
-        history.clear();
-        if (token != "moves") return;
-        while (in >> token) {
-            Move m;
-            if (!find_move(position, token, m)) {
-                say("info string illegal move " + token + ", ignoring the rest of the list");
+            if (iter_best_score <= window_alpha) {
+                // Fail-low: widen window downward and re-search
+                alpha = window_alpha - delta;
+                beta  = window_beta;
+                delta *= 2;
+            } else if (iter_best_score >= window_beta) {
+                // Fail-high: widen window upward and re-search
+                alpha = window_alpha;
+                beta  = window_beta + delta;
+                delta *= 2;
+            } else {
+                // Score within window — accept result
+                best_score = iter_best_score;
+                best_from  = iter_best_from;
+                best_to    = iter_best_to;
+                delta      = INITIAL_DELTA;
                 break;
             }
-            history.push_back(position.bb.hash(position.state));
-            position = apply_move(position, m);
         }
     }
 
-    void go(std::istringstream &in) {
-        static const char *KEYWORDS[] = {"searchmoves", "ponder", "wtime", "btime", "winc", "binc",
-                                         "movestogo", "depth", "nodes", "mate", "movetime", "infinite", "perft"};
-        Limits limits;
-        long long wtime = -1, btime = -1, winc = 0, binc = 0, movestogo = 0, movetime = -1;
-        bool ponder = false, reading_moves = false;
-        int perft_depth = 0;
-        std::string token;
+    // remember where our move leads, so the next search knows it has happened
+    auto played = white ? make_white_move(bb, state, best_from, best_to)
+                        : make_black_move(bb, state, best_from, best_to);
+    seen_positions.push_back(played.first.hash(played.second));
 
-        while (in >> token) {
-            if (std::find(std::begin(KEYWORDS), std::end(KEYWORDS), token) == std::end(KEYWORDS)) {
-                if (reading_moves) limits.searchmoves.push_back(token);
-                continue;
+    return {best_score, best_from, best_to};
+}
+std::pair<Bitboard, Gamestate> engine_move(const Bitboard &bb, const Gamestate &state, bool white, int depth) {
+    int from_sq, to_sq, score;
+    std::tie(score, from_sq, to_sq) = best_move(bb, state, white, depth);
+    if (from_sq == -1 || to_sq == -1) {
+        std::cout << "No legal moves available" << std::endl;
+        return {bb, state};
+    }
+    std::cout << "Best move: " << char('a' + (from_sq % 8)) << (from_sq / 8 + 1) << " to " << char('a' + (to_sq % 8)) << (to_sq / 8 + 1) << " with score " << score << std::endl;
+    if (white) {
+        return make_white_move(bb, state, from_sq, to_sq);
+    } else {
+        return make_black_move(bb, state,from_sq, to_sq);
+    }
+}       
+
+void import_fen( Bitboard &bb, Gamestate &state) {
+    clear_tt();
+    std::string input_fen;
+    std::cout << "Enter FEN string: ";
+    std::getline(std::cin, input_fen);
+    // 1. Reset all bitboards to 0 before parsing new state
+    bb.white_pawns = bb.white_knights = bb.white_bishops = 0;
+    bb.white_rooks = bb.white_queens = bb.white_kings = 0;
+    bb.black_pawns = bb.black_knights = bb.black_bishops = 0;
+    bb.black_rooks = bb.black_queens = bb.black_kings = 0;
+
+    // 2. Split FEN into individual fields using stringstream
+    std::stringstream ss(input_fen);
+    std::string pieces, active_color, castling, en_passant;
+    ss >> pieces >> active_color >> castling >> en_passant;
+
+    // 3. Parse Piece Placement Field
+    int rank = 7; // Start at rank 8 (index 7)
+    int file = 0; // Start at file A (index 0)
+
+    for (char c : pieces) {
+        if (c == '/') {
+            rank--;      // Move down to the next rank
+            file = 0;    // Reset back to file A
+        } 
+        else if (std::isdigit(c)) {
+            file += (c - '0'); // Skip empty squares
+        } 
+        else {
+            // Determine square index (assuming 0 = a1, 63 = h8 layout)
+            int square = rank * 8 + file;
+            std::uint64_t bit = 1ULL << square;
+
+            switch (c) {
+                case 'P': bb.white_pawns |= bit; break;
+                case 'N': bb.white_knights |= bit; break;
+                case 'B': bb.white_bishops |= bit; break;
+                case 'R': bb.white_rooks |= bit; break;
+                case 'Q': bb.white_queens |= bit; break;
+                case 'K': bb.white_kings |= bit; break;
+                case 'p': bb.black_pawns |= bit; break;
+                case 'n': bb.black_knights |= bit; break;
+                case 'b': bb.black_bishops |= bit; break;
+                case 'r': bb.black_rooks |= bit; break;
+                case 'q': bb.black_queens |= bit; break;
+                case 'k': bb.black_kings |= bit; break;
             }
-            reading_moves = token == "searchmoves";
-            if (token == "ponder") ponder = true;
-            else if (token == "infinite") limits.infinite = true;
-            else if (!reading_moves) {
-                long long value = 0;
-                if (!(in >> value)) break;
-                if (token == "wtime") wtime = value;
-                else if (token == "btime") btime = value;
-                else if (token == "winc") winc = value;
-                else if (token == "binc") binc = value;
-                else if (token == "movestogo") movestogo = value;
-                else if (token == "movetime") movetime = value;
-                else if (token == "depth") limits.depth = (int)std::max(1LL, std::min<long long>(value, MAX_DEPTH));
-                else if (token == "nodes") limits.nodes = (std::uint64_t)std::max(1LL, value);
-                else if (token == "mate") limits.mate = (int)value;
-                else if (token == "perft") perft_depth = (int)value;
-            }
+            file++;
         }
-
-        if (perft_depth > 0) {
-            std::uint64_t total = 0;
-            for (const Move &m : legal_moves(position, true)) {
-                const std::uint64_t n = perft(apply_move(position, m), perft_depth - 1);
-                say(move_to_uci(m) + ": " + std::to_string(n));
-                total += n;
-            }
-            say("Nodes searched: " + std::to_string(total));
-            return;
-        }
-
-        const long long time_left = position.state.white_to_move ? wtime : btime;
-        const long long increment = position.state.white_to_move ? winc : binc;
-        if (movetime >= 0) {
-            limits.hard_ms = std::max(1LL, movetime - move_overhead_ms);
-        } else if (time_left >= 0) {
-            const long long available = std::max(1LL, time_left - move_overhead_ms);
-            const long long moves_left = movestogo > 0 ? movestogo : 30;
-            limits.soft_ms = std::min(available, available / moves_left + increment * 3 / 4);
-            limits.hard_ms = std::min(limits.soft_ms * 3, movestogo == 1 ? available : available / 2);
-            limits.hard_ms = std::max(1LL, limits.hard_ms);
-        }
-
-        set_flags_and_wake(false, ponder);
-        search_start_ms = now_ms();
-        clock_start_ms = search_start_ms.load();
-        worker_is_unbounded = limits.infinite || ponder ||
-            (limits.hard_ms < 0 && limits.depth == MAX_DEPTH && !limits.nodes && !limits.mate);
-        // a bare "go" has no limit at all, so treat it like "go infinite"
-        if (worker_is_unbounded && !ponder) limits.infinite = true;
-        worker = std::thread(run_search, position, history, limits);
     }
 
-    void set_option(std::istringstream &in) {
-        std::string token, name, value;
-        in >> token;   // "name"
-        while (in >> token && token != "value") name += (name.empty() ? "" : " ") + token;
-        in >> value;
-        for (char &c : name) c = (char)std::tolower((unsigned char)c);
+    // 4. Update the aggregate helper bitboards
+    bb.white_all = bb.white_pawns | bb.white_knights | bb.white_bishops | 
+                   bb.white_rooks | bb.white_queens | bb.white_kings;
+    bb.black_all = bb.black_pawns | bb.black_knights | bb.black_bishops | 
+                   bb.black_rooks | bb.black_queens | bb.black_kings;
+    bb.all_pieces = bb.white_all | bb.black_all;
 
-        const int number = std::atoi(value.c_str());
-        if (name == "hash") resize_tt(std::max(1, std::min(number, MAX_HASH_MB)));
-        else if (name == "clear hash") clear_tt();
-        else if (name == "move overhead") move_overhead_ms = std::max(0, std::min(number, 5000));
-        else if (name != "ponder") say("info string unknown option " + name);
+    // 5. Parse Active Color Field
+    state.white_to_move = (active_color == "w");
+
+    // 6. Parse Castling Rights Field
+    state.castle[0] = (castling.find('K') != std::string::npos);
+    state.castle[1] = (castling.find('Q') != std::string::npos);
+    state.castle[2] = (castling.find('k') != std::string::npos);
+    state.castle[3] = (castling.find('q') != std::string::npos);
+
+    // 7. Parse En Passant Target Field
+    if (en_passant == "-" || en_passant.length() < 2) {
+        state.en_passant_target = -1;
+    } else {
+        int ep_file = en_passant[0] - 'a';
+        int ep_rank = en_passant[1] - '1';
+        state.en_passant_target = ep_rank * 8 + ep_file;
     }
-
-public:
-    Engine() {
-        parse_fen(START_FEN, position);
-        resize_tt(DEFAULT_HASH_MB);
-    }
-
-    void loop() {
-        std::string line;
-        bool quit = false;
-        while (!quit && std::getline(std::cin, line)) {
-            std::istringstream in(line);
-            std::string command;
-            if (!(in >> command)) continue;
-
-            if (command == "uci") {
-                say(std::string("id name ") + ENGINE_NAME);
-                say(std::string("id author ") + ENGINE_AUTHOR);
-                say("option name Hash type spin default " + std::to_string(DEFAULT_HASH_MB)
-                    + " min 1 max " + std::to_string(MAX_HASH_MB));
-                say("option name Clear Hash type button");
-                say("option name Ponder type check default false");
-                say("option name Move Overhead type spin default 30 min 0 max 5000");
-                say("uciok");
-            }
-            else if (command == "isready") say("readyok");
-            else if (command == "stop") stop_search();
-            else if (command == "quit") quit = true;
-            else if (command == "ponderhit") {
-                clock_start_ms = now_ms();       // our clock starts running now
-                set_flags_and_wake(stop_requested, false);
-            }
-            else if (command == "ucinewgame") { stop_search(); clear_tt(); }
-            else if (command == "position")   { stop_search(); set_position(in); }
-            else if (command == "go")         { stop_search(); go(in); }
-            else if (command == "setoption")  { stop_search(); set_option(in); }
-            else if (command == "d")          { print_board(position.bb); }
-            else if (command == "debug" || command == "register") { /* nothing to do */ }
-            else say("info string unknown command " + command);
-        }
-        // If input was simply piped in, let a search with a fixed limit finish first
-        if (!quit && !worker_is_unbounded) wait_for_search();
-        stop_search();
-    }
-};
+}
 
 int main() {
-    std::ios::sync_with_stdio(false);
     innit_zorbrist();
-    Engine engine;
-    engine.loop();
+    Bitboard bb;
+    Gamestate state;
+    cout << "Enter search depth (e.g., 4): ";
+    int depth;
+    cin >> depth;
+    cin.ignore(); // Clear newline from input buffer
+    cout <<"import FEN (I) or new game (N)? ";
+    char choice;
+    cin >> choice;
+    cin.ignore(); // Clear newline from input buffer
+    if (choice == 'I' || choice == 'i') {
+        import_fen(bb, state);
+        cout << "what is the castling rights (e.g., KQkq for all, - for none)? ";
+        string castling_input;
+        cin >> castling_input;
+        state.castle[0] = (castling_input.find('K') != std::string::npos);
+        state.castle[1] = (castling_input.find('Q') != std::string::npos);
+        state.castle[2] = (castling_input.find('k') != std::string::npos);
+        state.castle[3] = (castling_input.find('q') != std::string::npos);
+    } else {
+        clear_tt();
+        bb = Bitboard();
+        state = Gamestate();
+    }
+    cout << "what colour are you playing (W)hite or (B)lack? ";
+    char player_choice;
+    cin >> player_choice;
+    cin.ignore(); // Clear newline from input buffer
+
+    int player_colour = (player_choice == 'W' || player_choice == 'w') ? 1 : 0;
+    
+    while (true) {
+        nodes_searched = 0;
+        if (state.white_to_move == player_colour) {
+            // Player's turn
+            std::string move_input;
+            std::cout << "Enter your move (e.g., e2e4): ";
+            std::getline(std::cin, move_input);
+            if (move_input.length() != 4) {
+                std::cout << "Invalid move format. Please use the format e2e4." << std::endl;
+                continue;
+            }
+            int from_file = move_input[0] - 'a';
+            int from_rank = move_input[1] - '1';
+            int to_file   = move_input[2] - 'a';
+            int to_rank   = move_input[3] - '1';
+            int from_sq = from_rank * 8 + from_file;
+            int to_sq   = to_rank * 8 + to_file;
+            auto result = state.white_to_move ? make_white_move(bb, state, from_sq, to_sq)
+                                              : make_black_move(bb, state, from_sq, to_sq);
+            bb = result.first;
+            state = result.second;
+        } else {
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            auto result = engine_move(bb, state, state.white_to_move, depth);
+            bb = result.first;
+            state = result.second;
+            cout << nodes_searched << " nodes searched" << endl;
+                std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+                auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+                std::cout << "Time taken: " << duration << " ms" << std::endl;
+            float nps = nodes_searched / (duration / 1000.0);
+            std::cout << "Nodes per second: " << nps << std::endl;
+            print_board(bb);
+
+        }
+        
+        if (is_checkmate(bb, state)) {
+            std::cout << "Checkmate! " << (state.white_to_move ? "Black" : "White") << " wins!" << std::endl;
+            break;
+        } else if (is_stalemate(bb, state)) {
+            std::cout << "Stalemate! It's a draw!" << std::endl;
+            break;
+        }
+    }
     return 0;
 }
