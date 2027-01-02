@@ -1,9 +1,12 @@
-// Platypus 2.4 - UCI chess engine
-// Build: g++ -O3 -march=native -std=c++17 -pthread platypus2.4.cpp -o platypus
+// Platypus 2.5 - UCI chess engine
+// Build: g++ -O3 -mpopcnt -static -std=c++17 -pthread platypus2.4.cpp -o platypus2.4.exe
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
+#include <exception>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -1136,23 +1139,6 @@ bool is_passed_pawn(int sq_idx, const Bitboard &bb, bool white) {
     }
 }
 
-int doubled_pawn_penalty(const Bitboard &bb) {
-    int score = 0;
-    const std::uint64_t FILE_A = 0x0101010101010101ULL;
-
-    for (int x = 0; x < 8; ++x) {
-        std::uint64_t file_mask = FILE_A << x; 
-        if (__builtin_popcountll(bb.white_pawns & file_mask) > 1) {
-            score += -10;
-        }
-        if (__builtin_popcountll(bb.black_pawns & file_mask) > 1) {
-            score += 10; 
-        }
-    }
-    return score;
-}
-
-
 // index 0-5: P N B R Q K
 inline int piece_type_index(char p) {
     switch (toupper(p)) {
@@ -1210,9 +1196,13 @@ int evaluate(const Bitboard &bb, bool endgame, const Gamestate &state) {
             int sign = white ? 1 : -1;
             mg_score += sign * (MG_VALUE[piece_idx] + pesto_lookup(mg_table, sq, white));
             eg_score += sign * (EG_VALUE[piece_idx] + pesto_lookup(eg_table, sq, white));
-            if (piece_idx == 0) { // pawn-specific extras, kept from the old eval
-                if (white) { if (is_passed_pawn(sq, bb, true))  mg_score += 80 + 10 * (sq / 8), eg_score += 80 + 10 * (sq / 8); }
-                else       { if (is_passed_pawn(sq, bb, false)) mg_score -= 80 + 10 * (7 - sq / 8), eg_score -= 80 + 10 * (7 - sq / 8); }
+            if (piece_idx == 0 && is_passed_pawn(sq, bb, white)) {
+                // by rank, counted from the pawn's own side
+                static const int PASSED_MG[8] = {0, 5, 10, 15, 30, 55, 90, 0};
+                static const int PASSED_EG[8] = {0, 15, 20, 35, 60, 100, 160, 0};
+                const int r = white ? sq / 8 : 7 - sq / 8;
+                mg_score += sign * PASSED_MG[r];
+                eg_score += sign * PASSED_EG[r];
             }
         }
     };
@@ -1231,11 +1221,19 @@ int evaluate(const Bitboard &bb, bool endgame, const Gamestate &state) {
     accumulate(bb.black_queens,  4, MG_QUEEN_TABLE,  EG_QUEEN_TABLE,  false);
     accumulate(bb.black_kings,   5, MG_KING_TABLE,   EG_KING_TABLE,   false);
 
+    // doubled pawns: penalty for each extra pawn on a file
+    for (int f = 0; f < 8; ++f) {
+        const std::uint64_t file = FILE_A << f;
+        const int extra = std::max(0, __builtin_popcountll(bb.white_pawns & file) - 1)
+                        - std::max(0, __builtin_popcountll(bb.black_pawns & file) - 1);
+        mg_score -= 10 * extra;
+        eg_score -= 20 * extra;
+    }
+
     int phase = game_phase(bb);
     mg_score += castling_evaluation(state);
     int score = (mg_score * phase + eg_score * (TOTAL_PHASE - phase)) / TOTAL_PHASE;
 
-    score += doubled_pawn_penalty(bb);
     score += queen_development_pen(bb);
     score += mop_up(bb);
     return score;
@@ -1538,10 +1536,10 @@ int minmax(const Bitboard &bb, const Gamestate &state, bool white, int depth, in
 }
 
 
-// UCI engine info
+// ---- UCI front end and search driver ----
 
-const char *ENGINE_NAME = "Platypus 2.4";
-const char *ENGINE_AUTHOR = "arctiX";   
+const char *ENGINE_NAME = "Platypus 2.5";
+const char *ENGINE_AUTHOR = "arctiX";
 const char *START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 struct Position {
@@ -1564,8 +1562,36 @@ long long now_ms() {
 }
 
 std::mutex output_mutex;
+
+// Build with -DPLATYPUS_LOG to record the conversation with the GUI in platypus_log.txt
+std::string log_path = "platypus_log.txt";   // main() puts it in the program's own folder
+void log_line(const char *direction, const std::string &line) {
+#ifdef PLATYPUS_LOG
+    static std::mutex log_mutex;
+    static std::ofstream file(log_path, std::ios::app);
+    static const long long started = now_ms();
+    std::lock_guard<std::mutex> lock(log_mutex);
+    file << now_ms() - started << " ms " << direction << ' ' << line << std::endl;
+#else
+    (void)direction;
+    (void)line;
+#endif
+}
+
+#ifdef PLATYPUS_LOG
+void log_crash(int sig) {
+    log_line("CRASH", "signal " + std::to_string(sig));
+    std::_Exit(3);
+}
+void log_terminate() {
+    log_line("CRASH", "unhandled C++ exception");
+    std::_Exit(3);
+}
+#endif
+
 void say(const std::string &line) {
     std::lock_guard<std::mutex> lock(output_mutex);
+    log_line("sent", line);
     std::cout << line << std::endl;
 }
 
@@ -1729,6 +1755,7 @@ void run_search(Position root, std::vector<std::uint64_t> history, Limits limits
     const bool white = root.state.white_to_move;
     const int sign = white ? 1 : -1;
 
+    log_line("info", "search thread started");
     nodes_searched = 0;
     seldepth = 0;
     node_limit = limits.nodes;
@@ -2003,6 +2030,7 @@ public:
         std::string line;
         bool quit = false;
         while (!quit && std::getline(std::cin, line)) {
+            log_line("got ", line);
             std::istringstream in(line);
             std::string command;
             if (!(in >> command)) continue;
@@ -2032,15 +2060,25 @@ public:
             else if (command == "debug" || command == "register") { /* nothing to do */ }
             else say("info string unknown command " + command);
         }
+        log_line("info", quit ? "quit received" : "input closed by the GUI");
         // If input was simply piped in, let a search with a fixed limit finish first
         if (!quit && !worker_is_unbounded) wait_for_search();
         stop_search();
     }
 };
 
-int main() {
+int main(int, char **argv) {
+    const std::string program = argv[0];
+    const auto slash = program.find_last_of("/\\");
+    if (slash != std::string::npos) log_path = program.substr(0, slash + 1) + log_path;
     std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);   // reading input must not flush cout while the search thread writes
     innit_zorbrist();
+    log_line("info", "engine started");
+#ifdef PLATYPUS_LOG
+    for (int sig : {SIGSEGV, SIGILL, SIGFPE, SIGABRT}) std::signal(sig, log_crash);
+    std::set_terminate(log_terminate);
+#endif
     Engine engine;
     engine.loop();
     return 0;
